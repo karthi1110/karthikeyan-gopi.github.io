@@ -391,32 +391,67 @@ LIMIT 20;
 
 #### Join Flow Logs and Resolver Logs for the Full Picture
 
-Join on the resolved IP (`answer.Rdata = fl.pkt_dstaddr`) — **not** on `srcaddr`, because the source in Resolver logs is CoreDNS, not the individual pod:
+Join on the resolved IP (`answer.Rdata = fl.pkt_dstaddr`) — **not** on `srcaddr`, because the source in Resolver logs is CoreDNS, not the individual pod. Using CTEs keeps the logic clean: the `dns` CTE unnests and filters Resolver logs by date, while `flows` aggregates connection metrics from VPC flow logs, excluding private RFC-1918 ranges. The final join links each outbound connection to its domain name:
 
 ```sql
-SELECT
-  fl.pkt_srcaddr    AS pod_ip,
-  rl.query_name     AS domain,
-  fl.pkt_dstaddr    AS external_ip,
-  fl.dstport,
-  SUM(fl.bytes)     AS total_bytes,
-  COUNT(*)          AS connection_count
-FROM vpc_flow_logs_nat fl
-JOIN (
-  SELECT query_name, answer.Rdata AS resolved_ip
+WITH dns AS (
+  SELECT
+    answer.Rdata        AS resolved_ip,
+    query_name          AS domain,
+    query_type,
+    rcode,
+    query_timestamp
   FROM resolver_query_logs
   CROSS JOIN UNNEST(answers) AS t(answer)
-) rl ON fl.pkt_dstaddr = rl.resolved_ip
-WHERE
-  fl.flow_direction = 'ingress'
-  AND fl.action     = 'ACCEPT'
-  AND fl.pkt_dstaddr NOT LIKE '10.%'
-GROUP BY fl.pkt_srcaddr, rl.query_name, fl.pkt_dstaddr, fl.dstport
-ORDER BY total_bytes DESC
+  WHERE query_timestamp LIKE '2026-04-23%'
+),
+flows AS (
+  SELECT
+    pkt_srcaddr AS src_ip,
+    pkt_dstaddr AS external_ip,
+    dstport,
+    protocol,
+    COUNT(*)    AS connection_count,
+    SUM(bytes)  AS total_bytes,
+    MIN(from_unixtime("start")) AS first_seen,
+    MAX(from_unixtime("end"))   AS last_seen
+  FROM vpc_flow_logs_nat
+  WHERE
+    flow_direction = 'ingress'
+    AND action = 'ACCEPT'
+    AND srcaddr NOT LIKE '<nat_private_ip>'
+    AND pkt_dstaddr NOT LIKE '10.%'
+    AND pkt_dstaddr NOT LIKE '172.16.%'
+    AND pkt_dstaddr NOT LIKE '192.168.%'
+    AND date(from_unixtime("start")) = DATE '2026-04-23'
+  GROUP BY pkt_srcaddr, pkt_dstaddr, dstport, protocol
+)
+
+SELECT
+  f.src_ip,
+  f.external_ip,
+  d.domain,
+  d.query_type,
+  f.connection_count,
+  f.total_bytes,
+  MAX(d.query_timestamp) AS last_dns_query_ts
+FROM flows f
+JOIN dns d
+  ON f.external_ip = d.resolved_ip
+GROUP BY
+  f.src_ip,
+  f.external_ip,
+  d.domain,
+  d.query_type,
+  f.connection_count,
+  f.total_bytes
+ORDER BY
+  f.connection_count DESC,
+  last_dns_query_ts DESC
 LIMIT 50;
 ```
 
-This gives you the pod IP from VPC flow logs, the domain name behind the destination IP from Resolver logs, and how much data was transferred. You still get the full picture — you just can't trace the DNS query itself back to the individual pod without CoreDNS logs.
+This gives you the pod IP from VPC flow logs, the domain name behind the destination IP from Resolver logs, connection counts, bytes transferred, and the most recent DNS query timestamp — all in one result. The RFC-1918 filters (`10.%`, `172.16.%`, `192.168.%`) ensure only truly external destinations appear.
 
 ## Lessons Learned
 
@@ -498,7 +533,7 @@ If you just need occasional ad-hoc investigation (not continuous monitoring), a 
 
 ## Conclusion
 
-VPC flow logs on the NAT gateway ENI — queried via `pkt-srcaddr` — tell you *which pod* is talking to *which external IP* and *how much*. Route 53 Resolver query logs tell you the *domain name* behind that IP. R53 Resolver logs won't expose individual pod IPs (CoreDNS is the caller), but joining on the destination IP closes the loop: you go from "something is hitting `142.250.80.46`" to "pods are connecting to `telemetry.vendor.com`" in a single Athena query.
+VPC flow logs on the NAT gateway ENI — queried via `pkt-srcaddr` — tell you *which pod* is talking to *which external IP* and *how much*. Route 53 Resolver query logs tell you the *domain name* behind that IP. R53 Resolver logs won't expose individual pod IPs (CoreDNS is the caller), but joining on the destination IP closes the loop: you go from "something is hitting `142.250.80.46`" to "pods are connecting to `api.vendor.com`" in a single Athena query.
 
 ## Related Resources
 - <a href="https://docs.aws.amazon.com/vpc/latest/userguide/flow-log-records.html" target="_blank">VPC Flow Log Record Fields Reference</a>
